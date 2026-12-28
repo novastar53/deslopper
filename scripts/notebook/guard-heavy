@@ -1,0 +1,141 @@
+#!/usr/bin/python3 -I
+"""Shared macOS guard for a single interruptible foreground command."""
+import fcntl
+import os
+import re
+import signal
+import stat
+import subprocess as sp
+import sys
+import time
+
+LOCK = os.path.expanduser("~/.local/share/agent-heavy.lock")
+# Job RSS is diagnostic. System pressure and headroom control termination.
+MIN_FREE = 25
+INTERVAL = 1.0
+STOP = 75
+
+class Unsafe(Exception):
+    pass
+
+def log(message):
+    print("[guard-heavy] " + message, file=sys.stderr, flush=True)
+
+def query(*args):
+    result = sp.run(args, timeout=2, capture_output=True, text=True,
+                    env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})
+    if result.returncode or result.stderr.strip():
+        raise Unsafe("cannot verify memory via " + args[0])
+    return result.stdout
+
+def sample(group=None):
+    level = query("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level").strip()
+    if level != "1":
+        raise Unsafe("macOS memory pressure elevated or unknown (level %s)" % level)
+    report = query("/usr/bin/memory_pressure", "-Q")
+    m = re.search(r"System-wide memory free percentage:\s*(\d+)%", report)
+    if not m or not MIN_FREE <= int(m[1]) <= 100:
+        raise Unsafe("memory headroom below %d%% or unreadable" % MIN_FREE)
+    # ps reports resident KiB. Sum the isolated job group, including its workers.
+    rows = query("/bin/ps", "-axo", "pid=,pgid=,rss=")
+    rss = 0
+    visible = False
+    found = False
+    for line in rows.splitlines():
+        if not line.strip():
+            continue
+        pid, pgid, kib = map(int, line.split())
+        visible |= pid == os.getpid()
+        if group is not None and pgid == group:
+            found = True
+            rss += kib
+    if not visible or (group is not None and not found):
+        raise Unsafe("process group memory unavailable")
+    return "pressure normal, memory indicator %s%%, job RSS %d MiB" % (m[1], rss // 1024)
+
+def alive(group):
+    try:
+        os.killpg(group, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+def finish(proc):
+    rc = proc.poll()
+    return rc if rc is not None and not alive(proc.pid) else None
+
+def stop(proc):
+    # No force quit. Keep the lock until the group actually exits.
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    warn = time.monotonic() + 5
+    while finish(proc) is None:
+        if time.monotonic() >= warn:
+            log("still waiting for the interrupted job to exit, lock held")
+            warn += 30
+        time.sleep(0.25)
+
+def main(args):
+    if args != ["--check"] and (len(args) < 2 or args[0] != "--"):
+        log("usage: guard-heavy --check | guard-heavy -- PROGRAM [ARG ...]")
+        return 64
+    fd = None
+    child = None
+    signals = []
+    handlers = {}
+    try:
+        fd = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        s = os.fstat(fd)
+        if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or s.st_uid != os.getuid() or s.st_mode & 0o077:
+            raise Unsafe("invalid shared lock file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Unsafe("another heavy job holds the lock")
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            handlers[sig] = signal.signal(sig, lambda n, frame: signals.append(n))
+        log("preflight " + sample())
+        if signals:
+            raise Unsafe("cancelled before launch")
+        if args == ["--check"]:
+            return 0
+        child = sp.Popen(args[1:], start_new_session=True, pass_fds=(fd,))
+        next_log = time.monotonic() + 30
+        while True:
+            if signals:
+                raise Unsafe("cancelled")
+            code = finish(child)
+            if code is not None:
+                child = None
+                return code if code >= 0 else 128-code
+            start = time.monotonic()
+            try:
+                status = sample(child.pid)
+            except Unsafe:
+                # A short command may have finished during the ps sample.
+                if finish(child) is None:
+                    raise
+                continue
+            if start >= next_log:
+                log(status)
+                next_log = start + 30
+            until = start + INTERVAL
+            while not signals and time.monotonic() < until:
+                if finish(child) is not None:
+                    break
+                time.sleep(0.1)
+    except (Unsafe, OSError, ValueError, sp.SubprocessError) as exc:
+        log("stopping: " + str(exc))
+        return STOP
+    finally:
+        if child is not None and finish(child) is None:
+            stop(child)
+        if fd is not None:
+            os.close(fd)
+        for sig, old in handlers.items():
+            signal.signal(sig, old)
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

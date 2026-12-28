@@ -1,0 +1,13 @@
+# Ignore every new file until explicitly selected as source.
+*
+!.gitignore
+!README.md
+!blog.py
+!rst_mapped.py
+!sequential.py
+!serial_combine.py
+!serial_rewrite.py
+!test_serial_rewrite.py
+!run
+!run-sequential
+!guard-heavy

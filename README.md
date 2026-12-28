@@ -4,12 +4,18 @@ Deslopper analyzes complete documents and revises them through coarse-to-fine re
 
 This release is for noncommercial use only. [License](LICENSE)
 
+## Notebook workflow in this fork
+
+This fork of [Deslopper v0.4.0rc2](https://github.com/deslopper/deslopper/tree/v0.4.0rc2) adds an optional [Jupyter notebook workflow for macOS](scripts/notebook/README.md). It runs language analysis one model at a time, saves checkpoints and checks that the five editing passes preserve equations, citations, numbers and examples. The original notebook stays intact. Local simulations and paid OpenAI rewrites are separate options.
+
+The changes live under `scripts/notebook/` and use the same noncommercial terms. The upstream CLI remains available.
+
 ## Install
 
 Deslopper requires Python 3.11 or 3.12. The Python package is platform independent. Automated checks cover Linux, macOS, and Windows. Large language-analysis dependencies may have platform-specific upstream availability.
 
 ```text
-git clone https://github.com/deslopper/deslopper.git
+git clone https://github.com/novastar53/deslopper.git
 cd deslopper
 python -m pip install ".[analysis,hub]"
 ```

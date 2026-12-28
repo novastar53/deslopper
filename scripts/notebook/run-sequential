@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd -P)"
+python="${DESLOPPER_PYTHON:-$here/../../.venv/bin/python}"
+if [[ -z "${DESLOPPER_PYTHON:-}" && ! -x "$python" ]]; then
+    python="$HOME/.local/share/deslopper-v0.4.0rc2/.venv/bin/python"
+fi
+if [[ ! -x "$python" || ! -x "$HOME/.local/bin/guard-heavy" ]]; then
+    echo "Set up the Python environment and shared macOS guard as described in scripts/notebook/README.md." >&2
+    exit 1
+fi
+umask 077
+unset ANTHROPIC_API_KEY DESLOP_OPENAI_MODEL DESLOP_PLUGINS
+entry=sequential.py
+if [[ ${1:-} == --rewrite ]]; then
+    entry=serial_rewrite.py
+    shift
+fi
+if [[ "$entry" != serial_rewrite.py || " $* " != *" --openai "* ]]; then
+    unset OPENAI_API_KEY
+fi
+export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+export HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 HF_DATASETS_DISABLE_PROGRESS_BARS=1
+export HF_ENABLE_PARALLEL_LOADING=false HF_HUB_DISABLE_IMPLICIT_TOKEN=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+export RAYON_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1
+export TOKENIZERS_PARALLELISM=false
+exec "$HOME/.local/bin/guard-heavy" -- "$python" -IBu "$here/$entry" "$@"

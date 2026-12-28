@@ -1,0 +1,121 @@
+"""Regression checks against a completed offline run. No model or API requests."""
+import hashlib
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import serial_rewrite as rw
+
+
+class SolAdapter(unittest.TestCase):
+    def test_local_responses_request(self):
+        import httpx
+        import openai
+        example = "We encode $P$ using 8 bits."
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            reply = json.dumps({"text": example.replace("8", "7")})
+            return httpx.Response(200, json={
+                "id": "resp_mock", "object": "response", "status": "completed",
+                "model": rw.SolResponses.MODEL, "created_at": 1,
+                "output": [{"type": "message", "role": "assistant", "id": "msg_mock",
+                            "status": "completed", "content": [
+                                {"type": "output_text", "text": reply, "annotations": []}]}],
+                "usage": {"input_tokens": 9000, "input_tokens_details": {"cached_tokens": 2000},
+                          "output_tokens": 500, "output_tokens_details": {"reasoning_tokens": 100},
+                          "total_tokens": 9500}})
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+            client = openai.OpenAI(api_key="offline", base_url="https://offline.invalid/v1",
+                                   http_client=http, max_retries=0)
+            with patch.dict(os.environ, OPENAI_API_KEY="offline"), patch.object(openai, "OpenAI", return_value=client):
+                provider = rw.SolBlogProvider()
+            result = provider.complete("JSON\nCURRENT SECTION:\n"+example+"\n\nCOMPLETE DOCUMENT:\n"+example,
+                                       seed=1, variant_index=1)
+        self.assertEqual(len(requests), 1)
+        body = requests[0]
+        self.assertEqual(body["model"], "gpt-6.2-sol")
+        self.assertEqual(body["reasoning"]["effort"], "low")
+        self.assertEqual(body["max_output_tokens"], 4096)
+        self.assertFalse(body["store"])
+        self.assertNotIn("seed", body)
+        self.assertEqual(json.loads(result["text"])["text"], example)
+        self.assertEqual(provider.rejected[0]["fields"], ["numbers"])
+        self.assertAlmostEqual(result["cost_usd"], 0.0192)
+
+    def test_requires_key(self):
+        with patch.dict(os.environ, OPENAI_API_KEY=""):
+            with self.assertRaisesRegex(Exception, "OPENAI_API_KEY"):
+                rw.SolBlogProvider()
+
+class Integration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.data = rw.load(run / "report.json")
+        cls.source = (run / "source.md").read_text()
+        cls.final = (run / "simulation.md").read_text().removesuffix("\n")
+        cls.hints = rw.load(run / "hints.json")
+
+    def test_matches_current_notebook(self):
+        raw = notebook.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), self.data["integration"]["notebook_sha256"])
+        self.assertEqual(self.source, "\n\n".join(b["text"] for b in rw.extract(raw)))
+
+    def test_passes_and_scores(self):
+        requested = rw.verify_passes(run/"editor", self.source, self.final, self.data, self.hints)
+        scores = rw.load(run/"scoring"/"combine.json")
+        self.assertEqual(set(scores), {rw.seq.key(t) for t in requested})
+        for s in self.data["sections"]:
+            for side in ("source","final"):
+                self.assertEqual(scores[s[side+"_sha256"]], s[side+"_slop_index"])
+            self.assertEqual(s["changed"], s["source_sha256"] != s["final_sha256"])
+        self.assertTrue(any(s["changed"] for s in self.data["sections"]))
+        self.assertTrue(all(len(s["categories"])==6 for s in scores.values()))
+
+    def test_no_repeated_calls_on_resume(self):
+        records = [json.loads(line) for line in (run/"editor"/"call_ledger.jsonl").read_text().splitlines()]
+        self.assertTrue(all(r["model"].startswith("fake:") for r in records))
+        expected = [(f"section_{s['section']:04d}","coarse_to_fine_"+p)
+                    for s in self.data["sections"] for p in self.data["passes"]]
+        self.assertEqual([(r["paragraph_id"],r["purpose"]) for r in records],expected)
+
+    def test_mapping(self):
+        rows = rw.extract(notebook.read_bytes())
+        data = rw.load(Path(rw.load(run/"manifest.json")["analysis"])/"input.json")
+        blocks = [i for i,row in enumerate(rows) if rw.plain(row["text"])]
+        self.assertTrue(self.hints)
+        for h in self.hints:
+            self.assertIn(h["paragraph"],blocks)
+            self.assertEqual(h["cell"],rows[h["paragraph"]]["cell"])
+        self.assertEqual(data["text"].split("\n\n"),[rw.plain(rows[i]["text"]) for i in blocks])
+
+    def test_stale_input_rejected(self):
+        import argparse
+        args = argparse.Namespace(notebook=notebook,analysis=None,resume=run,openai=None)
+        raw = notebook.read_bytes()+b"\n"
+        real = Path.read_bytes
+        with patch.object(rw, "HERE", run.parent), \
+             patch.object(Path, "read_bytes", lambda p: raw if p==notebook else real(p)), \
+             patch.object(rw.seq,"run_stages",side_effect=AssertionError("Unexpected model call")):
+            with self.assertRaisesRegex(ValueError,"Stale run"):
+                rw.execute(args)
+
+    def test_unsafe_edits_rejected(self):
+        from deslop_fullmode.providers import FakeProvider
+        example = "## Title\n\nWe saw *Alice* in [a book](https://example.org) [7] with $P$ and 8 bits."
+        for old,new in (("Title","Other"),("Alice","Bob"),("org","com"),("[7]","[6]"),("$P$","$Q$"),("8","9")):
+            fixture = {"text":json.dumps({"text":example.replace(old,new)})}
+            with patch.object(FakeProvider,"complete",return_value=fixture):
+                r=rw.Simulation().complete("Test\nCURRENT SECTION:\n"+example+"\n\nCOMPLETE DOCUMENT:\n"+example,
+                                           seed=1,variant_index=1)
+                self.assertEqual(json.loads(r["text"])["text"],example)
+
+if __name__ == "__main__":
+    notebook, run = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
+    unittest.main(argv=[sys.argv[0]], verbosity=2)
