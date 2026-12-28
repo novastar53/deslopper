@@ -2,13 +2,51 @@
 import hashlib
 import json
 import os
+import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import serial_rewrite as rw
+
+
+class CheckpointReader(unittest.TestCase):
+    @staticmethod
+    def envelope(payload):
+        fields = b"\x82\xa6config\x80\xa5state\xc6" + struct.pack(">I", len(payload))
+        return b"\x91\xc6" + struct.pack(">I", len(fields) + len(payload)) + fields + payload
+
+    def test_archive_offsets(self):
+        from spacy_stream import parts
+        payload = b"PK\x03\x04test"
+        with tempfile.TemporaryFile() as f:
+            f.write(self.envelope(payload))
+            f.seek(0)
+            metadata, view = parts(f)
+            self.assertEqual(metadata, self.envelope(b""))
+            self.assertEqual(view.read(4), payload[:4])
+            self.assertEqual(view.seek(-4, os.SEEK_END), 4)
+            buf = bytearray(4)
+            self.assertEqual(view.readinto(buf), 4)
+            self.assertEqual(buf, b"test")
+            self.assertEqual(view.seek(-8, os.SEEK_CUR), 0)
+            with self.assertRaises(ValueError):
+                view.seek(-1)
+
+    def test_rejects_corrupt_lengths(self):
+        from spacy_stream import parts
+        good = self.envelope(b"PK\x03\x04test")
+        for offset in (5, len(good)-9):
+            bad = bytearray(good)
+            bad[offset] ^= 1
+            with tempfile.TemporaryFile() as f:
+                f.write(bad)
+                f.seek(0)
+                with self.assertRaises(ValueError):
+                    parts(f)
 
 
 class SolAdapter(unittest.TestCase):

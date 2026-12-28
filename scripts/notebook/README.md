@@ -204,7 +204,13 @@ omits headings, displayed equations and non-prose blocks, replacing inline
 maths with x for linguistic analysis. The installed engine limits the Stanza
 document pass to 20,000 characters. All individual paragraphs are also parsed.
 The classifier stages save their outputs for the standard Deslopper rules.
-IsaNLP loads its original weights via memory mapping. Cached spaCy documents
+IsaNLP loads its original weights via memory mapping. For en_core_web_trf
+3.8.0 with spacy-curated-transformers 0.3.1, the sequential spaCy worker
+reads the embedded PyTorch archive directly from the installed model file.
+It verifies both MessagePack lengths and requires an exact match between
+the weights and model. An unrecognised layout stops the stage. The loader
+only runs inside the CPU worker and leaves the model files intact.
+Cached spaCy documents
 keep annotations and discard transformer activations. A smaller FastCoref
 calculation computes mention scores in rows for long inputs.
 

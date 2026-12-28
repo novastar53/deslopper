@@ -91,7 +91,8 @@ def spacy_stage(data):
     print("Validated",len(lengths),"cached documents. Remaining:",len(pending),flush=True)
     if not pending:
         return lengths
-    nlp = spacy.load("en_core_web_trf")
+    from spacy_stream import load_pipeline
+    nlp = load_pipeline()
     for node in nlp.get_pipe("transformer").model.walk():
         if "stride" in node.attrs and "batch_size" in node.attrs:
             node.attrs["batch_size"] = 1

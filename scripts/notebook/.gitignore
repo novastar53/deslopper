@@ -4,6 +4,7 @@
 !README.md
 !blog.py
 !rst_mapped.py
+!spacy_stream.py
 !sequential.py
 !serial_combine.py
 !serial_rewrite.py
