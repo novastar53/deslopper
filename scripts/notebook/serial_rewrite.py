@@ -17,6 +17,11 @@ import sequential as seq
 from blog import (BlogProvider, PreserveExamples, Simulation, coarse_to_fine as editor, config,
                   editorial_hints, extract, plain, protected)
 from deslop_fullmode.providers import OpenAIProvider
+from codex_provider import CodexProvider
+
+
+class CodexBlogProvider(PreserveExamples, CodexProvider):
+    pass
 
 
 class SolResponses(OpenAIProvider):
@@ -39,6 +44,18 @@ class SolResponses(OpenAIProvider):
                 reasoning={"effort": "low"}, max_output_tokens=self.max_tokens,
                 text={"format": {"type": "json_object"}})
         except APIError as exc:
+            if getattr(exc, "status_code", None) == 429:
+                # The upstream loop otherwise continues through every remaining section.
+                import re
+                def safe(value):
+                    value = str(value or "unknown")
+                    return value if re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", value) and not value.startswith("sk-") else "unknown"
+                headers = exc.response.headers
+                details = [safe(getattr(exc, "code", None)), safe(getattr(exc, "type", None))]
+                for field in ("retry-after", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests",
+                              "x-ratelimit-remaining-tokens", "x-ratelimit-remaining-requests"):
+                    details.append(field + "=" + safe(headers.get(field)))
+                raise SystemExit("HTTP 429 " + " ".join(details)) from None
             # Don't let an API error body containing credentials or prose enter the ledger.
             status = getattr(exc, "status_code", None)
             raise RuntimeError(f"OpenAI {type(exc).__name__} (HTTP {status})") from None
@@ -153,7 +170,10 @@ def verify_passes(work, source, final, report, hints):
 
 
 def execute(args):
-    if args.openai == SolResponses.MODEL:
+    if getattr(args, "codex", False):
+        os.environ.pop("OPENAI_API_KEY", None)
+        provider = CodexBlogProvider()
+    elif args.openai == SolResponses.MODEL:
         provider = SolBlogProvider()
         os.environ.pop("OPENAI_API_KEY", None)  # Keep it out of local analysis workers.
     elif args.openai:
@@ -175,12 +195,16 @@ def execute(args):
     cfg = config.load(required=True)
     check(cfg["reference_mode"]=="academic_ml","Expected academic_ml")
     corpus = config.reference_paths(cfg)[0]
-    mode = "openai" if args.openai else "simulation"
-    tag = dict(notebook_sha256=digest, draft_sha256=seq.key(draft),mode=mode,model=args.openai)
+    mode = "openai" if args.openai else ("codex" if getattr(args, "codex", False) else "simulation")
+    tag = dict(notebook_sha256=digest, draft_sha256=seq.key(draft), mode=mode,
+               model=provider.model if mode == "codex" else args.openai)
     if args.resume:
         run = local_run(args.resume,"rewrite-")
         manifest = load(run/"manifest.json")
-        check(all(manifest[k]==v for k,v in tag.items()),"Stale run, model or mode mismatch")
+        expected = dict(tag)
+        if mode == "codex" and manifest["mode"] == "openai":
+            expected["mode"] = "openai"  # Explicit one-way switch, same model and source.
+        check(all(manifest[k]==v for k,v in expected.items()),"Stale run, model or mode mismatch")
         analysis = local_run(Path(manifest["analysis"]),"serial-")
     else:
         if args.analysis:
@@ -209,13 +233,15 @@ def execute(args):
         requested.append(text)
         return {"deferred_sha256":seq.key(text)}
     check(notebook.read_bytes()==raw, "Source changed after analysis")
-    with (run/"editor.log").open("a") as log, contextlib.redirect_stderr(log):
-        final, report = editor.rewrite_document(draft,{"findings":hints},provider,
-                                                 work,corpus,score_function=defer)
-    if provider.rejected:
-        with (run/"rejections.jsonl").open("a") as stream:
-            for entry in provider.rejected:
-                print(json.dumps(entry),file=stream)
+    try:
+        with (run/"editor.log").open("a") as log, contextlib.redirect_stderr(log):
+            final, report = editor.rewrite_document(draft,{"findings":hints},provider,
+                                                     work,corpus,score_function=defer)
+    finally:
+        if provider.rejected:
+            with (run/"rejections.jsonl").open("a") as stream:
+                for entry in provider.rejected:
+                    print(json.dumps(entry),file=stream)
     check(requested==verify_passes(work,draft,final,report,hints),"Wrong scoring order")
     rejected = run/"rejections.jsonl"
     rejects = [json.loads(s) for s in rejected.read_text().splitlines()] if rejected.exists() else []
@@ -231,7 +257,7 @@ def execute(args):
         check(report["summary"]["calls"]==len(report["sections"])*5,"Unexpected fixture call count")
         report["summary"]["spend_usd_estimate"]=0
     check(notebook.read_bytes()==raw,"Source changed during revision")
-    output = "simulation.md" if not args.openai else "draft-for-review.md"
+    output = "simulation.md" if mode == "simulation" else "draft-for-review.md"
     (run/output).write_text(final+"\n",encoding="utf8")
     diff = difflib.unified_diff(draft.splitlines(True),final.splitlines(True),"source.md",output)
     (run/"changes.diff").write_text("".join(diff),encoding="utf8")
@@ -242,6 +268,10 @@ def execute(args):
                    scores=len(requested),distinct_passages=len(scores),score_workers=stats,
                    editor_calls=report["summary"]["calls"],changed_sections=report["summary"]["sections_changed"],
                    network_calls=0 if mode=="simulation" else None)
+    if mode == "codex":
+        with (work/"call_ledger.jsonl").open() as ledger:
+            summary["returned_by_model"] = dict(Counter(
+                r["model"] for r in map(json.loads, ledger) if r["outcome"]=="returned"))
     report["integration"]=summary
     seq.write(run/"report.json",report)
     seq.write(run/"summary.json",summary)
@@ -253,6 +283,7 @@ if __name__=="__main__":
     parser.add_argument("notebook",type=Path)
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run",action="store_true",help="Offline simulation with real local scores")
+    mode.add_argument("--codex",action="store_true",help="Use ChatGPT-signed-in Codex with GPT-6.2 Sol")
     mode.add_argument("--openai",metavar="MODEL",help="Send the full extracted draft to OpenAI (paid). Recommended: "+SolResponses.MODEL)
     source=parser.add_mutually_exclusive_group()
     source.add_argument("--analysis",type=Path,help="Reuse a completed serial-* directory")

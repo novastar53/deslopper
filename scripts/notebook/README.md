@@ -89,14 +89,32 @@ completed passes and scoring stages. An interrupted live request without a
 saved response could be billed twice. After pressure stops, inspect any partial
 results and reduce the workload before resuming with permission.
 
-The optional live mode replaces `--dry-run` with `--openai MODEL`. It requires
-an API key in the environment, sends the whole extracted draft and evidence on
-each call, and may incur charges. No budget cap is applied. Review the output
-for changes in meaning, even if all automated checks pass.
+Both live modes send the whole extracted draft and evidence on each call.
+No budget cap is applied. Review the output for changes in meaning, even
+if all automated checks pass.
+
+### Codex with ChatGPT sign-in
+
+Check that `codex login status` reports ChatGPT sign-in. The following uses
+the Codex allowance for five separate GPT-6.2 Sol calls per section. Each
+call runs sequentially in an ephemeral, read-only session with shell and
+web search disabled. The runner reads the structured reply and applies the
+same preservation checks as the API profile.
+
+```sh
+./run-sequential --rewrite "$post" --codex
+```
+
+To finish an interrupted GPT-6.2 Sol API run with Codex, supply `--codex
+--resume rewrite-EXAMPLE` and the original notebook. This is an explicit
+exception to the same-mode rule. The original manifest records the starting
+provider. The final summary counts returned calls by provider. The API cost
+estimate excludes Codex usage. Failed attempts remain in the call ledger.
 
 ### OpenAI setup for the sequential runner
 
-Use `--openai gpt-6.2-sol` for the Responses API profile. It uses low reasoning
+Use `--openai gpt-6.2-sol` with an OpenAI API key for the paid Responses API
+profile. A 429 response stops the run at the last completed pass. It uses low reasoning
 effort, JSON output, `store=false` and a limit of 4,096 output tokens per call.
 Other model names use Deslopper's original adapter. Local analysis and the
 offline simulation need no key.

@@ -49,7 +49,65 @@ class CheckpointReader(unittest.TestCase):
                     parts(f)
 
 
+class CodexAdapter(unittest.TestCase):
+    @patch("codex_provider.shutil.which", return_value="/mock/codex")
+    @patch("codex_provider.subprocess.run")
+    def test_requires_chatgpt(self, run_cli, which):
+        run_cli.return_value.returncode = 0
+        run_cli.return_value.stdout = b"Logged in with API key"
+        with self.assertRaises(SystemExit):
+            rw.CodexBlogProvider()
+        self.assertEqual(run_cli.call_count, 1)
+
+    @patch("codex_provider.shutil.which", return_value="/mock/codex")
+    @patch("codex_provider.subprocess.run")
+    def test_read_only_edit(self, run_cli, which):
+        from types import SimpleNamespace
+
+        def fake_cli(argv, **kw):
+            self.assertFalse({"OPENAI_API_KEY","CODEX_API_KEY"} & kw["env"].keys())
+            if argv[1:] == ["login","status"]:
+                return SimpleNamespace(returncode=0, stdout=b"Logged in using ChatGPT")
+            self.assertEqual(argv[1], "exec")
+            self.assertIn("--ephemeral", argv)
+            self.assertEqual(argv[argv.index("--sandbox")+1], "read-only")
+            self.assertEqual(argv[argv.index("--model")+1], "gpt-6.2-sol")
+            self.assertIn(b"CURRENT SECTION:", kw["input"])
+            self.assertTrue(Path(argv[argv.index("--output-schema")+1]).is_file())
+            answer = dict(text="We encode $Q$.", changes=[], findings_addressed=[],
+                          findings_retained=[], factual_check_one="pass", factual_check_two="pass")
+            events = [dict(type="item.completed", item=dict(type="agent_message",text=json.dumps(answer))),
+                      dict(type="turn.completed",usage=dict(input_tokens=800,output_tokens=55))]
+            for event in events:
+                kw["stdout"].write((json.dumps(event)+"\n").encode())
+            return SimpleNamespace(returncode=0)
+
+        run_cli.side_effect = fake_cli
+        with patch.dict(os.environ, OPENAI_API_KEY="offline", CODEX_API_KEY="offline"):
+            provider = rw.CodexBlogProvider()
+            result = provider.complete("Edit\nCURRENT SECTION:\nWe encode $P$.\n\nCOMPLETE DOCUMENT:\nWe encode $P$.",
+                                       seed=11, variant_index=1)
+        self.assertEqual(json.loads(result["text"])["text"], "We encode $P$.")
+        self.assertEqual(provider.rejected[0]["fields"], ["math"])
+        self.assertIsNone(result["cost_usd"])
+
+
 class SolAdapter(unittest.TestCase):
+    def test_quota_stops_without_logging_response(self):
+        import httpx
+        import openai
+        from unittest.mock import Mock
+        req = httpx.Request("POST","https://offline.invalid/v1/responses")
+        exc = openai.RateLimitError("private-text",response=httpx.Response(429,request=req),
+                                    body={"code":"credit_balance_exhausted","type":"insufficient_quota"})
+        client = Mock()
+        client.responses.create.side_effect = exc
+        with patch.dict(os.environ,OPENAI_API_KEY="offline"),patch.object(openai,"OpenAI",return_value=client):
+            with self.assertRaises(SystemExit) as cm:
+                rw.SolResponses().complete("test",variant_index=1,seed=1)
+        self.assertIn("credit_balance_exhausted",str(cm.exception))
+        self.assertNotIn("private-text",str(cm.exception))
+
     def test_local_responses_request(self):
         import httpx
         import openai

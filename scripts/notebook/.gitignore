@@ -3,6 +3,7 @@
 !.gitignore
 !README.md
 !blog.py
+!codex_provider.py
 !rst_mapped.py
 !spacy_stream.py
 !sequential.py
